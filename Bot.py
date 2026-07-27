@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import shutil
 import re
+import hashlib
 import base64
 import mimetypes
 import requests
@@ -111,6 +112,34 @@ def init_memory_db():
                     due_at TEXT,
                     fired INTEGER DEFAULT 0,
                     created_at TEXT
+                )
+            ''')
+            # Table for watch/monitor-mode watchers -- checked periodically by a
+            # background thread; only notifies when something actually changes,
+            # rather than firing on a fixed schedule regardless of content.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS watchers (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    watch_type TEXT,
+                    target TEXT,
+                    pattern TEXT,
+                    check_interval_seconds INTEGER,
+                    last_state TEXT,
+                    last_checked_at TEXT,
+                    notify_title TEXT,
+                    active INTEGER DEFAULT 1,
+                    created_at TEXT
+                )
+            ''')
+            # Table for multi-step task plans -- gives the model a structured,
+            # user-visible checklist for complex tasks instead of working ad-hoc.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS plans (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT,
+                    steps_json TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
                 )
             ''')
             conn.commit()
@@ -1240,6 +1269,286 @@ def _scheduled_notification_worker():
         time.sleep(20)
 
 
+_VALID_WATCH_TYPES = {"url_change", "url_up", "file_change", "log_pattern"}
+
+
+def create_watcher(watch_type, target, check_interval_minutes, notify_title, pattern=None):
+    """
+    Registers a watcher that a background thread checks periodically. Only
+    sends a notification when something actually changes/matches -- not on a
+    fixed schedule regardless of content, which is what makes this
+    "monitoring" rather than just another timer.
+
+    watch_type must be one of:
+      - "url_change": notifies when a URL's content changes since last check.
+      - "url_up": notifies when a URL's up/down status changes (200 vs error).
+      - "file_change": notifies when a file's size or content changes.
+      - "log_pattern": notifies when new text matching `pattern` (regex) is
+        appended to a file since the last check.
+    """
+    try:
+        if watch_type not in _VALID_WATCH_TYPES:
+            return json.dumps({
+                "status": "error",
+                "message": f"watch_type must be one of {sorted(_VALID_WATCH_TYPES)}, got '{watch_type}'."
+            })
+        if watch_type == "log_pattern" and not pattern:
+            return json.dumps({"status": "error", "message": "log_pattern watchers require a 'pattern' argument."})
+
+        interval_seconds = max(30, int(float(check_interval_minutes) * 60))
+
+        with sqlite3.connect(MEMORY_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO watchers (watch_type, target, pattern, check_interval_seconds, last_state, "
+                "last_checked_at, notify_title, active, created_at) VALUES (?, ?, ?, ?, NULL, NULL, ?, 1, ?)",
+                (watch_type, target, pattern, interval_seconds, notify_title, datetime.now().isoformat())
+            )
+            conn.commit()
+            watcher_id = cursor.lastrowid
+
+        return json.dumps({
+            "status": "success",
+            "id": watcher_id,
+            "message": (
+                f"Watcher #{watcher_id} created: {watch_type} on '{target}', checked every "
+                f"{interval_seconds // 60} minute(s). You'll get a notification only if something "
+                f"actually changes -- not on every check."
+            )
+        })
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+def list_watchers():
+    try:
+        with sqlite3.connect(MEMORY_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, watch_type, target, check_interval_seconds, last_checked_at, active "
+                "FROM watchers WHERE active = 1 ORDER BY id ASC"
+            )
+            rows = cursor.fetchall()
+        watchers = [
+            {
+                "id": r[0], "watch_type": r[1], "target": r[2],
+                "check_interval_minutes": r[3] // 60, "last_checked_at": r[4]
+            }
+            for r in rows
+        ]
+        return json.dumps({"status": "success", "active_watchers": watchers})
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+def cancel_watcher(watcher_id):
+    try:
+        with sqlite3.connect(MEMORY_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE watchers SET active = 0 WHERE id = ?", (int(watcher_id),))
+            conn.commit()
+            if cursor.rowcount == 0:
+                return json.dumps({"status": "error", "message": f"No active watcher found with id {watcher_id}."})
+        return json.dumps({"status": "success", "message": f"Watcher #{watcher_id} cancelled."})
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+def _check_single_watcher(watcher_row):
+    """
+    Runs the actual check for one watcher row and returns
+    (new_last_state, notify_message_or_None).
+    """
+    watcher_id, watch_type, target, pattern, last_state = watcher_row
+
+    try:
+        if watch_type == "url_change":
+            resp = requests.get(target, timeout=15)
+            new_hash = hashlib.sha256(resp.text.encode("utf-8", errors="ignore")).hexdigest()
+            if last_state is not None and new_hash != last_state:
+                return new_hash, f"Content changed on {target}"
+            return new_hash, None
+
+        if watch_type == "url_up":
+            try:
+                resp = requests.get(target, timeout=15)
+                new_state = "up" if resp.status_code < 400 else f"error({resp.status_code})"
+            except requests.exceptions.RequestException:
+                new_state = "down"
+            if last_state is not None and new_state != last_state:
+                return new_state, f"{target} status changed: {last_state} -> {new_state}"
+            return new_state, None
+
+        if watch_type == "file_change":
+            safe_path = _resolve_safe_path(target)
+            if not os.path.exists(safe_path):
+                new_state = "missing"
+            else:
+                stat = os.stat(safe_path)
+                new_state = f"{stat.st_size}:{stat.st_mtime}"
+            if last_state is not None and new_state != last_state:
+                return new_state, f"File changed: {target}"
+            return new_state, None
+
+        if watch_type == "log_pattern":
+            safe_path = _resolve_safe_path(target)
+            if not os.path.exists(safe_path):
+                return last_state, None
+            current_size = os.path.getsize(safe_path)
+            last_offset = int(last_state) if last_state else 0
+            if current_size < last_offset:
+                last_offset = 0  # file was truncated/rotated -- rescan from start
+            new_content = ""
+            if current_size > last_offset:
+                with open(safe_path, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(last_offset)
+                    new_content = f.read()
+            if new_content and re.search(pattern, new_content):
+                snippet = new_content.strip()[-300:]
+                return str(current_size), f"Pattern '{pattern}' found in {target}: ...{snippet}"
+            return str(current_size), None
+
+    except Exception as e:
+        return last_state, None  # a failed check just tries again next interval, doesn't spam a notification
+
+    return last_state, None
+
+
+def _watcher_worker():
+    """
+    Background daemon thread, started once at process startup. Every 30
+    seconds, checks any active watcher whose interval has elapsed, and sends
+    a notification only if that watcher's check actually detected a change.
+    """
+    while True:
+        try:
+            now = datetime.now()
+            with sqlite3.connect(MEMORY_DB_PATH) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, watch_type, target, pattern, last_state, check_interval_seconds, "
+                    "last_checked_at, notify_title FROM watchers WHERE active = 1"
+                )
+                rows = cursor.fetchall()
+
+            for (w_id, watch_type, target, pattern, last_state,
+                 interval_seconds, last_checked_at, notify_title) in rows:
+                due = True
+                if last_checked_at:
+                    elapsed = (now - datetime.fromisoformat(last_checked_at)).total_seconds()
+                    due = elapsed >= interval_seconds
+                if not due:
+                    continue
+
+                new_state, notify_message = _check_single_watcher(
+                    (w_id, watch_type, target, pattern, last_state)
+                )
+
+                with sqlite3.connect(MEMORY_DB_PATH) as conn:
+                    conn.execute(
+                        "UPDATE watchers SET last_state = ?, last_checked_at = ? WHERE id = ?",
+                        (new_state, now.isoformat(), w_id)
+                    )
+                    conn.commit()
+
+                if notify_message:
+                    send_notification(notify_title or "Watcher Alert", notify_message)
+        except Exception as e:
+            print(f"[warning] Watcher worker error: {e}")
+
+        time.sleep(30)
+
+
+_VALID_PLAN_STEP_STATUSES = {"pending", "in_progress", "done", "skipped"}
+
+
+def create_plan(title, steps):
+    """
+    Creates a visible, structured checklist for a complex multi-step task.
+    'steps' should be a list of short step descriptions (or a JSON array
+    string of them). Use this at the START of a task that has several
+    distinct stages, so the user can see the whole plan up front, then call
+    update_plan_step as each one is completed.
+    """
+    try:
+        if isinstance(steps, str):
+            try:
+                steps = json.loads(steps)
+            except Exception:
+                steps = [s.strip() for s in steps.split("\n") if s.strip()]
+
+        if not isinstance(steps, list) or not steps:
+            return json.dumps({"status": "error", "message": "steps must be a non-empty list of step descriptions."})
+
+        step_objects = [{"text": str(s), "status": "pending"} for s in steps]
+        if step_objects:
+            step_objects[0]["status"] = "in_progress"
+
+        now = datetime.now().isoformat()
+        with sqlite3.connect(MEMORY_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "INSERT INTO plans (title, steps_json, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (title, json.dumps(step_objects), now, now)
+            )
+            conn.commit()
+            plan_id = cursor.lastrowid
+
+        return json.dumps({
+            "status": "success",
+            "type": "plan",
+            "plan_id": plan_id,
+            "title": title,
+            "steps": step_objects
+        })
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)})
+
+
+def update_plan_step(plan_id, step_index, status):
+    """
+    Updates one step's status in an existing plan. status must be one of:
+    pending, in_progress, done, skipped. Call this as each step is actually
+    completed, so the user's visible checklist stays in sync with real progress.
+    """
+    try:
+        if status not in _VALID_PLAN_STEP_STATUSES:
+            return json.dumps({
+                "status": "error",
+                "message": f"status must be one of {sorted(_VALID_PLAN_STEP_STATUSES)}, got '{status}'."
+            })
+
+        with sqlite3.connect(MEMORY_DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT title, steps_json FROM plans WHERE id = ?", (int(plan_id),))
+            row = cursor.fetchone()
+            if not row:
+                return json.dumps({"status": "error", "message": f"No plan found with id {plan_id}."})
+
+            title, steps_json = row
+            steps = json.loads(steps_json)
+            step_index = int(step_index)
+            if not (0 <= step_index < len(steps)):
+                return json.dumps({"status": "error", "message": f"step_index {step_index} out of range (0-{len(steps)-1})."})
+
+            steps[step_index]["status"] = status
+            cursor.execute(
+                "UPDATE plans SET steps_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(steps), datetime.now().isoformat(), int(plan_id))
+            )
+            conn.commit()
+
+        return json.dumps({
+            "status": "success",
+            "type": "plan",
+            "plan_id": int(plan_id),
+            "title": title,
+            "steps": steps
+        })
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)})
+
+
 _WEATHER_CODE_DESCRIPTIONS = {
     0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
     45: "Fog", 48: "Depositing rime fog",
@@ -1759,6 +2068,11 @@ AVAILABLE_TOOLS = {
     "send_notification": send_notification,
     "schedule_notification": schedule_notification,
     "list_scheduled_notifications": list_scheduled_notifications,
+    "create_watcher": create_watcher,
+    "list_watchers": list_watchers,
+    "cancel_watcher": cancel_watcher,
+    "create_plan": create_plan,
+    "update_plan_step": update_plan_step,
     "weather_check": weather_check,
     "http_request": http_request,
     "web_search": web_search
@@ -1952,6 +2266,92 @@ TOOLS_SCHEMA = [
             "parameters": {
                 "type": "object",
                 "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_watcher",
+            "description": (
+                "Registers a background watcher that periodically checks something and sends a notification ONLY "
+                "when it actually changes -- not on a fixed schedule regardless of content. Use this when the user "
+                "wants to be alerted about a change/event rather than a simple timed reminder. watch_type options: "
+                "'url_change' (notify when a webpage's content changes), 'url_up' (notify when a URL's up/down "
+                "status changes), 'file_change' (notify when a file in the sandbox changes), 'log_pattern' (notify "
+                "when new text matching a regex pattern is appended to a file)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "watch_type": {"type": "string", "description": "One of: url_change, url_up, file_change, log_pattern."},
+                    "target": {"type": "string", "description": "The URL to check, or the file path (relative to project root) to watch."},
+                    "check_interval_minutes": {"type": "number", "description": "How often to check, in minutes. Minimum effective interval is 0.5 (30 seconds)."},
+                    "notify_title": {"type": "string", "description": "Title to use for the notification when a change is detected."},
+                    "pattern": {"type": "string", "description": "Required only for log_pattern: a regex pattern to search for in newly-appended file content."}
+                },
+                "required": ["watch_type", "target", "check_interval_minutes", "notify_title"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_watchers",
+            "description": "Lists all currently active watchers. Use this if the user asks what's being monitored.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "cancel_watcher",
+            "description": "Cancels/deactivates an active watcher by its id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "watcher_id": {"type": "integer", "description": "The id of the watcher to cancel, from create_watcher or list_watchers."}
+                },
+                "required": ["watcher_id"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_plan",
+            "description": (
+                "Creates a visible, structured checklist for a complex multi-step task, shown directly to the user. "
+                "Call this FIRST, before starting work, whenever a request clearly has several distinct stages (e.g. "
+                "'set up a Flask project with a database, write tests, and add a README' has multiple stages). Don't "
+                "use this for simple single-action requests."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short title for the overall task."},
+                    "steps": {"type": "string", "description": "A JSON array of short step description strings, e.g. '[\\\"Set up project folder\\\", \\\"Write app.py\\\", \\\"Add tests\\\"]'."}
+                },
+                "required": ["title", "steps"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "update_plan_step",
+            "description": "Updates one step's status in an existing plan. Call this as each step actually completes, so the user's visible checklist reflects real progress.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "plan_id": {"type": "integer", "description": "The plan id, from create_plan."},
+                    "step_index": {"type": "integer", "description": "0-based index of the step to update."},
+                    "status": {"type": "string", "description": "One of: pending, in_progress, done, skipped."}
+                },
+                "required": ["plan_id", "step_index", "status"]
             }
         }
     },
@@ -2839,6 +3239,22 @@ HTML_TEMPLATE = r"""
           </div>
         `;
       }
+      if (parsed && parsed.type === "plan" && Array.isArray(parsed.steps)) {
+        autoOpenAttr = "open";
+        const STATUS_ICONS = { pending: '⬜', in_progress: '🔄', done: '✅', skipped: '⏭️' };
+        const stepsHtml = parsed.steps.map((step, i) => `
+          <div style="display:flex; align-items:flex-start; gap:8px; padding:4px 0;">
+            <span>${STATUS_ICONS[step.status] || '⬜'}</span>
+            <span style="flex:1; ${step.status === 'done' ? 'text-decoration:line-through; opacity:0.6;' : ''}">${escapeHtml(step.text)}</span>
+          </div>
+        `).join('');
+        alarmMarkup = `
+          <div class="alarm-intent-card">
+            <div class="sub-label">📋 Plan${parsed.title ? ': ' + escapeHtml(parsed.title) : ''}</div>
+            ${stepsHtml}
+          </div>
+        `;
+      }
     } catch(e) {}
 
     const payload = `
@@ -3471,6 +3887,14 @@ def agent_step():
                     "thread in this process -- no browser tab required. Use this whenever the user wants to be notified/reminded/alerted "
                     "at a future time (not right now).\n"
                     "- list_scheduled_notifications: lists notifications that are scheduled but haven't fired yet.\n"
+                    "- create_watcher: registers a background monitor that checks a URL or file periodically and notifies ONLY when it "
+                    "actually changes (content change, up/down status, or a log pattern appearing) -- use this for 'let me know if X "
+                    "changes/goes down/happens' requests, as opposed to a simple timed reminder.\n"
+                    "- list_watchers: lists active watchers. - cancel_watcher: cancels one by id.\n"
+                    "- create_plan: creates a visible checklist for a complex multi-step task -- call this FIRST for any request with "
+                    "several distinct stages, before starting work, so the user can see the whole plan up front.\n"
+                    "- update_plan_step: updates one step's status (pending/in_progress/done/skipped) as you actually complete it -- call "
+                    "this after finishing each step of a plan you created, so the visible checklist stays accurate.\n"
                     "- weather_check: looks up current weather conditions for a place name.\n"
                     "- http_request: makes a generic HTTP GET/POST/etc request to any URL and returns the status and response body.\n"
                     "- web_search: real-time web search (automatic fallback across DuckDuckGo Instant Answer API, DuckDuckGo HTML, DuckDuckGo "
@@ -3796,10 +4220,12 @@ if __name__ == '__main__':
     # 1. Force database schema setup before handling any HTTP traffic
     init_memory_db()
 
-    # 2. Start the background thread that fires scheduled notifications --
-    # runs independently of any browser tab or HTTP request, for the lifetime
-    # of this process. use_reloader=False below means this only starts once.
+    # 2. Start the background threads that fire scheduled notifications and
+    # check watchers -- run independently of any browser tab or HTTP request,
+    # for the lifetime of this process. use_reloader=False means these only
+    # start once.
     threading.Thread(target=_scheduled_notification_worker, daemon=True).start()
+    threading.Thread(target=_watcher_worker, daemon=True).start()
 
     # 3. Start the Flask server
     app.run(host='127.0.0.1', port=5000, debug=True, use_reloader=False, threaded=True)
