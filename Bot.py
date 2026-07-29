@@ -190,24 +190,6 @@ PROVIDER_REQUEST_TIMEOUT = 10
 _CLIENT_TIMEOUT = httpx.Timeout(connect=5.0, read=PROVIDER_REQUEST_TIMEOUT, write=PROVIDER_REQUEST_TIMEOUT, pool=PROVIDER_REQUEST_TIMEOUT)
 _CLIENT_MAX_RETRIES = 0
 
-# --- SambaNova: first-tried provider, optional (falls through to Groq if not
-# configured) ----------------------------------------------------------------
-SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY")
-SAMBANOVA_PRIMARY_MODEL = "Meta-Llama-3.3-70B-Instruct"
-
-sambanova_client = None
-if SAMBANOVA_API_KEY:
-    sambanova_client = OpenAI(
-        base_url="https://api.sambanova.ai/v1",
-        api_key=SAMBANOVA_API_KEY,
-        timeout=_CLIENT_TIMEOUT,
-        max_retries=_CLIENT_MAX_RETRIES,
-    )
-else:
-    print(
-        "[warning] SAMBANOVA_API_KEY not set -- running with no SambaNova tier."
-    )
-
 # --- Groq: primary provider ---------------------------------------------
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
@@ -358,19 +340,12 @@ def _is_rate_limited(exc):
 # entirely and respond in plain text claiming they have no shell/file/tool access,
 # even though the tool schema was included in the request. This regex catches that
 # pattern so agent_step can force a corrective retry instead of showing the user
-# a false "I can't do that" response. Also catches a related but distinct failure
-# seen from SambaNova's Llama-3.3 checkpoint: rather than denying tool access
-# outright, it sometimes decides a trivial request (like "Hi") REQUIRES a tool,
-# can't find a "suitable" one, and refuses -- instead of just answering
-# conversationally like the system prompt instructs.
+# a false "I can't do that" response.
 _TOOL_DENIAL_PATTERNS = re.compile(
     r"(i(?:'m| am)? (?:not )?(?:don'?t|do not|unable to) have (?:the )?(?:ability|access|capability)|"
-    r"i(?:'m| am) not able to (?:run|execute|access|read|write|list|use|perform|complete|do)|"
     r"i (?:can'?t|cannot|am unable to) (?:run|execute|access|read|write|list|use|perform)|"
     r"i (?:don'?t|do not) have (?:any )?(?:tools|tool access|shell access|file access)|"
     r"no (?:shell|file system|tool) access|"
-    r"(?:no|not) (?:a )?suitable (?:function|tool)|"
-    r"(?:provided|available) functions? (?:are|is) not suitable|"
     r"as an ai(?: language model)?,? i (?:can'?t|cannot|don'?t))",
     re.IGNORECASE
 )
@@ -581,16 +556,6 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
         )
 
     # --- Forced routing paths ---
-    if forced == "sambanova":
-        if sambanova_client is None:
-            raise RuntimeError("SambaNova was selected but SAMBANOVA_API_KEY is not configured.")
-        _notify("sambanova")
-        completion = sambanova_client.chat.completions.create(
-            model=SAMBANOVA_PRIMARY_MODEL, messages=clean_messages_payload,
-            tools=TOOLS_SCHEMA, tool_choice="auto", temperature=0.2
-        )
-        return completion, f"sambanova:{SAMBANOVA_PRIMARY_MODEL}"
-
     if forced == "groq_primary":
         _notify("groq_primary")
         completion = groq_client.chat.completions.create(
@@ -690,20 +655,6 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
         return completion, f"gemini:{GEMINI_PRIMARY_MODEL}"
 
     # --- Standard Fallthrough Chain (Fallback execution chains) ---
-    sambanova_error = None
-    if sambanova_client is not None:
-        try:
-            _notify("sambanova")
-            completion = sambanova_client.chat.completions.create(
-                model=SAMBANOVA_PRIMARY_MODEL, messages=clean_messages_payload,
-                tools=TOOLS_SCHEMA, tool_choice="auto", temperature=0.2
-            )
-            return completion, f"sambanova:{SAMBANOVA_PRIMARY_MODEL}"
-        except Exception as e:
-            sambanova_error = e
-    else:
-        sambanova_error = "SambaNova API key not configured"
-
     # Tries every Groq model in GROQ_MODEL_CHAIN in order (primary -> fallback ->
     # secondary fallback) before moving on to a different provider. Groq tracks
     # token quotas PER MODEL, so a rate limit or tool_use_failed error on one
@@ -818,7 +769,6 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
 
     raise RuntimeError(
         f"All providers failed.\n"
-        f"  - SambaNova error: {sambanova_error}\n"
         f"  - Groq error: {groq_error}\n"
         f"  - Cerebras error: {cerebras_error}\n"
         f"  - Mistral error: {mistral_error}\n"
@@ -1709,21 +1659,12 @@ def weather_check(location):
         return json.dumps({"status": "error", "message": str(e)})
 
 
-def http_request(url, method="GET", headers=None, body=None, params=None, timeout=15, save_to_file=None):
+def http_request(url, method="GET", headers=None, body=None):
     """
-    Makes an HTTP request to any URL. Improvements over a bare-bones version:
-    - 'params' adds query string parameters cleanly (JSON string or dict).
-    - JSON responses are auto-parsed into structured data ('json' field)
-      instead of always being raw text, since that's far more directly usable.
-    - A non-2xx status code is correctly reported as status='error' at the top
-      level (a 404/500 previously looked identical to a real success).
-    - One automatic retry on transient connection/timeout errors.
-    - Response timing (elapsed_ms) and the final URL (after any redirects).
-    - 'save_to_file' writes the raw response body directly to a file in the
-      sandbox instead of dumping it into the chat -- for downloads, images,
-      binaries, or any response too large/unsuitable to inline.
-    'headers' and 'body', if given, should be JSON strings; parsed as JSON
-    when possible, otherwise sent as raw text.
+    Makes a generic HTTP request to an arbitrary URL. 'headers' and 'body', if
+    given, should be JSON strings (e.g. body='{"key": "value"}') -- they're
+    parsed as JSON when possible, otherwise sent as raw text. Response body is
+    capped at 4000 characters to avoid flooding the conversation.
     """
     try:
         method = method.upper()
@@ -1737,89 +1678,29 @@ def http_request(url, method="GET", headers=None, body=None, params=None, timeou
             except Exception:
                 req_headers = {}
 
-        req_params = None
-        if params:
-            try:
-                req_params = json.loads(params) if isinstance(params, str) else dict(params)
-            except Exception:
-                req_params = None
-
-        request_kwargs = {
-            "headers": req_headers,
-            "params": req_params,
-            "timeout": max(1, min(int(timeout), 60))
-        }
+        request_kwargs = {"headers": req_headers, "timeout": 15}
         if body and method in ("POST", "PUT", "PATCH"):
             try:
                 request_kwargs["json"] = json.loads(body)
             except Exception:
                 request_kwargs["data"] = body
 
-        start_time = time.time()
+        response = requests.request(method, url, **request_kwargs)
 
-        # One automatic retry on transient connection/timeout errors -- free
-        # public APIs and mobile networks occasionally hiccup on a first try.
-        response = None
-        for attempt in range(2):
-            try:
-                response = requests.request(method, url, **request_kwargs)
-                break
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
-                if attempt == 0:
-                    time.sleep(1)
-                    continue
-                raise
-
-        elapsed_ms = round((time.time() - start_time) * 1000)
-
-        if save_to_file:
-            safe_path = _resolve_safe_path(save_to_file)
-            with open(safe_path, "wb") as f:
-                f.write(response.content)
-            return json.dumps({
-                "status": "success" if response.status_code < 400 else "error",
-                "status_code": response.status_code,
-                "saved_to": save_to_file,
-                "bytes_written": len(response.content),
-                "elapsed_ms": elapsed_ms,
-                "final_url": response.url
-            })
-
-        content_type = response.headers.get("Content-Type", "")
         MAX_BODY_CHARS = 4000
-
-        parsed_json = None
-        body_text = None
-        if "json" in content_type:
-            try:
-                parsed_json = response.json()
-            except Exception:
-                body_text = response.text
-        else:
-            body_text = response.text
-
-        truncated = False
-        if body_text is not None and len(body_text) > MAX_BODY_CHARS:
+        body_text = response.text
+        truncated = len(body_text) > MAX_BODY_CHARS
+        if truncated:
             body_text = body_text[:MAX_BODY_CHARS]
-            truncated = True
 
         result = {
-            # A non-2xx status is a real failure worth flagging at the top
-            # level even though the HTTP call itself "worked" -- otherwise a
-            # 404/500 looks identical to success.
-            "status": "success" if response.status_code < 400 else "error",
+            "status": "success",
             "status_code": response.status_code,
-            "content_type": content_type,
-            "final_url": response.url,
-            "elapsed_ms": elapsed_ms
+            "content_type": response.headers.get("Content-Type", ""),
+            "body": body_text
         }
-        if parsed_json is not None:
-            result["json"] = parsed_json
-        else:
-            result["body"] = body_text
-            if truncated:
-                result["message"] = f"Response body truncated to {MAX_BODY_CHARS} characters."
-
+        if truncated:
+            result["message"] = f"Response body truncated to {MAX_BODY_CHARS} characters."
         return json.dumps(result)
     except requests.exceptions.RequestException as e:
         return json.dumps({"status": "error", "message": f"Request failed: {e}"})
@@ -2538,11 +2419,9 @@ TOOLS_SCHEMA = [
         "function": {
             "name": "http_request",
             "description": (
-                "Makes an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD) to any URL. JSON responses are "
-                "automatically parsed into structured data (returned in the 'json' field); other responses come back "
-                "as raw text in 'body' (capped at 4000 characters). A non-2xx status code is reported as status='error' "
-                "even though the request itself completed. Use 'save_to_file' to write the raw response directly to a "
-                "file instead of returning it inline -- required for downloads, images, or any binary/large response."
+                "Makes a generic HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD) to any URL and returns the status "
+                "code, content type, and response body (capped at 4000 characters). Use this to call APIs, test "
+                "endpoints, or fetch raw data that doesn't need a full web search."
             ),
             "parameters": {
                 "type": "object",
@@ -2550,10 +2429,7 @@ TOOLS_SCHEMA = [
                     "url": {"type": "string", "description": "The full URL to request."},
                     "method": {"type": "string", "description": "HTTP method: GET, POST, PUT, PATCH, DELETE, or HEAD. Defaults to GET."},
                     "headers": {"type": "string", "description": "Optional JSON string of request headers, e.g. '{\\\"Authorization\\\": \\\"Bearer xyz\\\"}'."},
-                    "body": {"type": "string", "description": "Optional request body as a JSON string (sent as JSON) or plain text, for POST/PUT/PATCH."},
-                    "params": {"type": "string", "description": "Optional JSON string of query string parameters, e.g. '{\\\"page\\\": \\\"2\\\"}'."},
-                    "timeout": {"type": "integer", "description": "Request timeout in seconds (1-60). Defaults to 15."},
-                    "save_to_file": {"type": "string", "description": "Optional file path (relative to project root) to save the raw response body to, instead of returning it inline."}
+                    "body": {"type": "string", "description": "Optional request body as a JSON string (sent as JSON) or plain text, for POST/PUT/PATCH."}
                 },
                 "required": ["url"]
             }
@@ -3031,7 +2907,6 @@ HTML_TEMPLATE = r"""
       </select>
       <select id="model-select">
         <option value="auto">Auto Orchestrator</option>
-        <option value="sambanova">Force: SambaNova Llama3.3</option>
         <option value="groq_primary">Force: Primary Llama3.3</option>
         <option value="groq_fallback">Force: Fallback GPT-OSS</option>
         <option value="groq_secondary">Force: Secondary Llama3.1-8B</option>
