@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import shutil
 import re
+import ast
 import hashlib
 import base64
 import mimetypes
@@ -189,6 +190,24 @@ PROVIDER_REQUEST_TIMEOUT = 10
 _CLIENT_TIMEOUT = httpx.Timeout(connect=5.0, read=PROVIDER_REQUEST_TIMEOUT, write=PROVIDER_REQUEST_TIMEOUT, pool=PROVIDER_REQUEST_TIMEOUT)
 _CLIENT_MAX_RETRIES = 0
 
+# --- SambaNova: first-tried provider, optional (falls through to Groq if not
+# configured) ----------------------------------------------------------------
+SAMBANOVA_API_KEY = os.getenv("SAMBANOVA_API_KEY")
+SAMBANOVA_PRIMARY_MODEL = "Meta-Llama-3.3-70B-Instruct"
+
+sambanova_client = None
+if SAMBANOVA_API_KEY:
+    sambanova_client = OpenAI(
+        base_url="https://api.sambanova.ai/v1",
+        api_key=SAMBANOVA_API_KEY,
+        timeout=_CLIENT_TIMEOUT,
+        max_retries=_CLIENT_MAX_RETRIES,
+    )
+else:
+    print(
+        "[warning] SAMBANOVA_API_KEY not set -- running with no SambaNova tier."
+    )
+
 # --- Groq: primary provider ---------------------------------------------
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
@@ -339,12 +358,19 @@ def _is_rate_limited(exc):
 # entirely and respond in plain text claiming they have no shell/file/tool access,
 # even though the tool schema was included in the request. This regex catches that
 # pattern so agent_step can force a corrective retry instead of showing the user
-# a false "I can't do that" response.
+# a false "I can't do that" response. Also catches a related but distinct failure
+# seen from SambaNova's Llama-3.3 checkpoint: rather than denying tool access
+# outright, it sometimes decides a trivial request (like "Hi") REQUIRES a tool,
+# can't find a "suitable" one, and refuses -- instead of just answering
+# conversationally like the system prompt instructs.
 _TOOL_DENIAL_PATTERNS = re.compile(
     r"(i(?:'m| am)? (?:not )?(?:don'?t|do not|unable to) have (?:the )?(?:ability|access|capability)|"
+    r"i(?:'m| am) not able to (?:run|execute|access|read|write|list|use|perform|complete|do)|"
     r"i (?:can'?t|cannot|am unable to) (?:run|execute|access|read|write|list|use|perform)|"
     r"i (?:don'?t|do not) have (?:any )?(?:tools|tool access|shell access|file access)|"
     r"no (?:shell|file system|tool) access|"
+    r"(?:no|not) (?:a )?suitable (?:function|tool)|"
+    r"(?:provided|available) functions? (?:are|is) not suitable|"
     r"as an ai(?: language model)?,? i (?:can'?t|cannot|don'?t))",
     re.IGNORECASE
 )
@@ -555,6 +581,16 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
         )
 
     # --- Forced routing paths ---
+    if forced == "sambanova":
+        if sambanova_client is None:
+            raise RuntimeError("SambaNova was selected but SAMBANOVA_API_KEY is not configured.")
+        _notify("sambanova")
+        completion = sambanova_client.chat.completions.create(
+            model=SAMBANOVA_PRIMARY_MODEL, messages=clean_messages_payload,
+            tools=TOOLS_SCHEMA, tool_choice="auto", temperature=0.2
+        )
+        return completion, f"sambanova:{SAMBANOVA_PRIMARY_MODEL}"
+
     if forced == "groq_primary":
         _notify("groq_primary")
         completion = groq_client.chat.completions.create(
@@ -654,6 +690,20 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
         return completion, f"gemini:{GEMINI_PRIMARY_MODEL}"
 
     # --- Standard Fallthrough Chain (Fallback execution chains) ---
+    sambanova_error = None
+    if sambanova_client is not None:
+        try:
+            _notify("sambanova")
+            completion = sambanova_client.chat.completions.create(
+                model=SAMBANOVA_PRIMARY_MODEL, messages=clean_messages_payload,
+                tools=TOOLS_SCHEMA, tool_choice="auto", temperature=0.2
+            )
+            return completion, f"sambanova:{SAMBANOVA_PRIMARY_MODEL}"
+        except Exception as e:
+            sambanova_error = e
+    else:
+        sambanova_error = "SambaNova API key not configured"
+
     # Tries every Groq model in GROQ_MODEL_CHAIN in order (primary -> fallback ->
     # secondary fallback) before moving on to a different provider. Groq tracks
     # token quotas PER MODEL, so a rate limit or tool_use_failed error on one
@@ -768,6 +818,7 @@ def run_completion_with_retry(messages_payload, forced=None, on_provider_attempt
 
     raise RuntimeError(
         f"All providers failed.\n"
+        f"  - SambaNova error: {sambanova_error}\n"
         f"  - Groq error: {groq_error}\n"
         f"  - Cerebras error: {cerebras_error}\n"
         f"  - Mistral error: {mistral_error}\n"
@@ -942,6 +993,21 @@ def write_file(filepath, content):
             f.write(content)
 
         result = {"status": "success", "message": f"File '{filepath}' written successfully."}
+
+        # Auto-validate syntax immediately after writing, for file types we can
+        # check reliably with zero extra dependencies (Python via the ast
+        # module, JSON via json.loads). This lets the agent catch and
+        # self-correct its own broken code within the SAME turn, before ever
+        # telling the user the task is done -- rather than the person only
+        # discovering a SyntaxError later when they try to run it themselves.
+        validation_error = _validate_written_file_syntax(safe_path, filepath)
+        if validation_error:
+            result["syntax_warning"] = validation_error
+            result["message"] += (
+                " WARNING: this file has a syntax error (see 'syntax_warning'). Fix it with "
+                "another write_file call before telling the user the task is complete."
+            )
+
         if old_content is not None and old_content != content:
             diff_lines = difflib.unified_diff(
                 old_content.splitlines(keepends=True), content.splitlines(keepends=True),
@@ -953,6 +1019,34 @@ def write_file(filepath, content):
         return json.dumps(result)
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)})
+
+
+def _validate_written_file_syntax(safe_path, display_path):
+    """
+    Returns a human-readable error string if the file has a syntax error, or
+    None if it's valid (or not a file type this can check). Supports Python
+    (.py) via the ast module and JSON (.json) via json.load -- both
+    zero-dependency checks that work reliably in any environment, unlike
+    relying on external linters that may not be installed.
+    """
+    ext = os.path.splitext(safe_path)[1].lower()
+    try:
+        if ext == ".py":
+            with open(safe_path, "r", encoding="utf-8") as f:
+                source = f.read()
+            ast.parse(source, filename=display_path)
+            return None
+        if ext == ".json":
+            with open(safe_path, "r", encoding="utf-8") as f:
+                json.load(f)
+            return None
+    except SyntaxError as e:
+        return f"Python SyntaxError in {display_path}: {e.msg} (line {e.lineno}, column {e.offset})"
+    except json.JSONDecodeError as e:
+        return f"JSON parse error in {display_path}: {e.msg} (line {e.lineno}, column {e.colno})"
+    except Exception:
+        return None  # don't block the write on an unexpected validator issue
+    return None
 
 
 def execute_bash(command):
@@ -1549,6 +1643,7 @@ def update_plan_step(plan_id, step_index, status):
         return json.dumps({"status": "error", "message": str(e)})
 
 
+
 _WEATHER_CODE_DESCRIPTIONS = {
     0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
     45: "Fog", 48: "Depositing rime fog",
@@ -1614,12 +1709,21 @@ def weather_check(location):
         return json.dumps({"status": "error", "message": str(e)})
 
 
-def http_request(url, method="GET", headers=None, body=None):
+def http_request(url, method="GET", headers=None, body=None, params=None, timeout=15, save_to_file=None):
     """
-    Makes a generic HTTP request to an arbitrary URL. 'headers' and 'body', if
-    given, should be JSON strings (e.g. body='{"key": "value"}') -- they're
-    parsed as JSON when possible, otherwise sent as raw text. Response body is
-    capped at 4000 characters to avoid flooding the conversation.
+    Makes an HTTP request to any URL. Improvements over a bare-bones version:
+    - 'params' adds query string parameters cleanly (JSON string or dict).
+    - JSON responses are auto-parsed into structured data ('json' field)
+      instead of always being raw text, since that's far more directly usable.
+    - A non-2xx status code is correctly reported as status='error' at the top
+      level (a 404/500 previously looked identical to a real success).
+    - One automatic retry on transient connection/timeout errors.
+    - Response timing (elapsed_ms) and the final URL (after any redirects).
+    - 'save_to_file' writes the raw response body directly to a file in the
+      sandbox instead of dumping it into the chat -- for downloads, images,
+      binaries, or any response too large/unsuitable to inline.
+    'headers' and 'body', if given, should be JSON strings; parsed as JSON
+    when possible, otherwise sent as raw text.
     """
     try:
         method = method.upper()
@@ -1633,29 +1737,89 @@ def http_request(url, method="GET", headers=None, body=None):
             except Exception:
                 req_headers = {}
 
-        request_kwargs = {"headers": req_headers, "timeout": 15}
+        req_params = None
+        if params:
+            try:
+                req_params = json.loads(params) if isinstance(params, str) else dict(params)
+            except Exception:
+                req_params = None
+
+        request_kwargs = {
+            "headers": req_headers,
+            "params": req_params,
+            "timeout": max(1, min(int(timeout), 60))
+        }
         if body and method in ("POST", "PUT", "PATCH"):
             try:
                 request_kwargs["json"] = json.loads(body)
             except Exception:
                 request_kwargs["data"] = body
 
-        response = requests.request(method, url, **request_kwargs)
+        start_time = time.time()
 
+        # One automatic retry on transient connection/timeout errors -- free
+        # public APIs and mobile networks occasionally hiccup on a first try.
+        response = None
+        for attempt in range(2):
+            try:
+                response = requests.request(method, url, **request_kwargs)
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == 0:
+                    time.sleep(1)
+                    continue
+                raise
+
+        elapsed_ms = round((time.time() - start_time) * 1000)
+
+        if save_to_file:
+            safe_path = _resolve_safe_path(save_to_file)
+            with open(safe_path, "wb") as f:
+                f.write(response.content)
+            return json.dumps({
+                "status": "success" if response.status_code < 400 else "error",
+                "status_code": response.status_code,
+                "saved_to": save_to_file,
+                "bytes_written": len(response.content),
+                "elapsed_ms": elapsed_ms,
+                "final_url": response.url
+            })
+
+        content_type = response.headers.get("Content-Type", "")
         MAX_BODY_CHARS = 4000
-        body_text = response.text
-        truncated = len(body_text) > MAX_BODY_CHARS
-        if truncated:
+
+        parsed_json = None
+        body_text = None
+        if "json" in content_type:
+            try:
+                parsed_json = response.json()
+            except Exception:
+                body_text = response.text
+        else:
+            body_text = response.text
+
+        truncated = False
+        if body_text is not None and len(body_text) > MAX_BODY_CHARS:
             body_text = body_text[:MAX_BODY_CHARS]
+            truncated = True
 
         result = {
-            "status": "success",
+            # A non-2xx status is a real failure worth flagging at the top
+            # level even though the HTTP call itself "worked" -- otherwise a
+            # 404/500 looks identical to success.
+            "status": "success" if response.status_code < 400 else "error",
             "status_code": response.status_code,
-            "content_type": response.headers.get("Content-Type", ""),
-            "body": body_text
+            "content_type": content_type,
+            "final_url": response.url,
+            "elapsed_ms": elapsed_ms
         }
-        if truncated:
-            result["message"] = f"Response body truncated to {MAX_BODY_CHARS} characters."
+        if parsed_json is not None:
+            result["json"] = parsed_json
+        else:
+            result["body"] = body_text
+            if truncated:
+                result["message"] = f"Response body truncated to {MAX_BODY_CHARS} characters."
+
         return json.dumps(result)
     except requests.exceptions.RequestException as e:
         return json.dumps({"status": "error", "message": f"Request failed: {e}"})
@@ -2374,9 +2538,11 @@ TOOLS_SCHEMA = [
         "function": {
             "name": "http_request",
             "description": (
-                "Makes a generic HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD) to any URL and returns the status "
-                "code, content type, and response body (capped at 4000 characters). Use this to call APIs, test "
-                "endpoints, or fetch raw data that doesn't need a full web search."
+                "Makes an HTTP request (GET, POST, PUT, PATCH, DELETE, HEAD) to any URL. JSON responses are "
+                "automatically parsed into structured data (returned in the 'json' field); other responses come back "
+                "as raw text in 'body' (capped at 4000 characters). A non-2xx status code is reported as status='error' "
+                "even though the request itself completed. Use 'save_to_file' to write the raw response directly to a "
+                "file instead of returning it inline -- required for downloads, images, or any binary/large response."
             ),
             "parameters": {
                 "type": "object",
@@ -2384,7 +2550,10 @@ TOOLS_SCHEMA = [
                     "url": {"type": "string", "description": "The full URL to request."},
                     "method": {"type": "string", "description": "HTTP method: GET, POST, PUT, PATCH, DELETE, or HEAD. Defaults to GET."},
                     "headers": {"type": "string", "description": "Optional JSON string of request headers, e.g. '{\\\"Authorization\\\": \\\"Bearer xyz\\\"}'."},
-                    "body": {"type": "string", "description": "Optional request body as a JSON string (sent as JSON) or plain text, for POST/PUT/PATCH."}
+                    "body": {"type": "string", "description": "Optional request body as a JSON string (sent as JSON) or plain text, for POST/PUT/PATCH."},
+                    "params": {"type": "string", "description": "Optional JSON string of query string parameters, e.g. '{\\\"page\\\": \\\"2\\\"}'."},
+                    "timeout": {"type": "integer", "description": "Request timeout in seconds (1-60). Defaults to 15."},
+                    "save_to_file": {"type": "string", "description": "Optional file path (relative to project root) to save the raw response body to, instead of returning it inline."}
                 },
                 "required": ["url"]
             }
@@ -2862,6 +3031,7 @@ HTML_TEMPLATE = r"""
       </select>
       <select id="model-select">
         <option value="auto">Auto Orchestrator</option>
+        <option value="sambanova">Force: SambaNova Llama3.3</option>
         <option value="groq_primary">Force: Primary Llama3.3</option>
         <option value="groq_fallback">Force: Fallback GPT-OSS</option>
         <option value="groq_secondary">Force: Secondary Llama3.1-8B</option>
@@ -3858,6 +4028,10 @@ def agent_step():
                     "Do this BEFORE answering any question that requires seeing the whole file (e.g. \"summarize this file\", \"find all functions in "
                     "this file\") -- never answer based on only the first page of a large file while implying you've seen the whole thing. For files "
                     "small enough to fit in one call, there is nothing extra to do. "
+                    "SYNTAX VALIDATION MANDATE: every write_file call on a .py or .json file automatically checks the file's "
+                    "syntax immediately after writing. If the tool result includes a 'syntax_warning' field, the file you just "
+                    "wrote is broken -- do NOT tell the user the task is complete. Fix the error described and call write_file "
+                    "again immediately, checking the new result the same way, before moving on or responding to the user. "
                     "CONVERSATIONAL MANDATE: If the user asks general questions, conversational queries, or asks about your capabilities, "
                     "respond strictly in standard, conversational plain text. NEVER output dummy tool structures, mock code blocks, or placeholder function "
                     "syntax to illustrate examples, as this breaks API validation filters. "
